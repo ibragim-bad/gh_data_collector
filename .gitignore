@@ -2,6 +2,9 @@
 __pycache__/
 *.py[codz]
 *$py.class
+dump/
+nb/
+.DS_Store
 
 # C extensions
 *.so
