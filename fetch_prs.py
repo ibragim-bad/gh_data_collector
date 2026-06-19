@@ -4,7 +4,7 @@ Pull request collector for GitHub repositories.
 
 Reads repositories from a text file, fetches pull requests that were created
 and merged inside a provided date window, and saves the enriched results to
-both a JSONL progress log and an optional CSV file.
+a JSONL progress log, a final JSONL export, and an optional CSV file.
 
 The script mirrors the logic from `github_prs_oct2025.ipynb` and augments it
 with CLI flags, rate-limit handling, and crash-safe persistence.
@@ -70,6 +70,7 @@ query ($owner: String!, $name: String!, $pageSize: Int!, $cursor: String) {
         mergedAt
         baseRefOid
         headRefOid
+        headRefName
         author {
           login
         }
@@ -95,6 +96,22 @@ query ($owner: String!, $name: String!, $pageSize: Int!, $cursor: String) {
 
 TEST_PATH_PATTERN = re.compile(r"(?i)(test(?:ing|s)?|e2e)")
 DIFF_GIT_PATTERN = re.compile(r"^diff --git a/(.*?) b/(.*?)$")
+KNOWN_BOT_LOGINS = {
+    "dependabot[bot]",
+    "renovate[bot]",
+    "github-actions[bot]",
+    "pre-commit-ci[bot]",
+    "snyk-bot",
+    "greenkeeper[bot]",
+    "codecov[bot]",
+}
+DEPENDENCY_PR_PATTERN = re.compile(
+    r"(?i)"
+    r"(\b(?:dependabot|renovate|greenkeeper|snyk)\b|"
+    r"\b(?:chore|build|ci)\(deps?\)|"
+    r"\b(?:bump|update|upgrade)\b.{0,80}\b(?:dependenc(?:y|ies)|deps?|packages?|npm|pip|cargo|maven|gradle|gomod|go modules|crates?)\b|"
+    r"\b(?:dependenc(?:y|ies)|deps?)\b.{0,50}\b(?:bump|update|upgrade)\b)"
+)
 COLUMN_ORDER = [
     "base_commit",
     "created_at",
@@ -145,6 +162,15 @@ def parse_args() -> argparse.Namespace:
         help=f"Path to the JSONL file for incremental progress (default: {DEFAULT_PROGRESS_FILE}).",
     )
     parser.add_argument(
+        "--output-jsonl",
+        "--output-json",
+        dest="output_jsonl",
+        help=(
+            "Optional path to save the final JSONL export. Defaults to an auto-named "
+            "file derived from --repos-file and --end-date."
+        ),
+    )
+    parser.add_argument(
         "--output-csv",
         help="Optional path to save the final flattened data as a CSV.",
     )
@@ -169,6 +195,33 @@ def parse_args() -> argparse.Namespace:
         "--token-env",
         default="GITHUB_TOKEN",
         help="Environment variable that holds the GitHub token (default: GITHUB_TOKEN).",
+    )
+    parser.add_argument(
+        "--done-repos-file",
+        help=(
+            "Path to a checkpoint file containing repositories already fully processed. "
+            "Defaults to '<progress-jsonl>.repos_done'."
+        ),
+    )
+    parser.add_argument(
+        "--repo-status-jsonl",
+        help=(
+            "Path to append per-repository completion status, including zero-row repos. "
+            "Defaults to '<progress-jsonl>.repo_status.jsonl'."
+        ),
+    )
+    parser.add_argument(
+        "--include-bots",
+        action="store_true",
+        help="Include PRs authored by bot accounts. By default they are skipped before diff download.",
+    )
+    parser.add_argument(
+        "--include-dependency-prs",
+        action="store_true",
+        help=(
+            "Include dependency-update PRs from tools such as Dependabot/Renovate. "
+            "By default they are skipped before diff download."
+        ),
     )
     return parser.parse_args()
 
@@ -198,6 +251,66 @@ def load_repositories(path: str) -> List[Tuple[str, str]]:
     if not repos:
         raise ValueError(f"No repositories found in {path}.")
     return repos
+
+
+def sanitize_filename_part(value: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", value.strip().lower())
+    cleaned = re.sub(r"_+", "_", cleaned).strip("._-")
+    return cleaned or "unknown"
+
+
+def auto_output_jsonl_path(repos_file: str, end_date: str) -> Path:
+    repos_path = Path(repos_file)
+    stem = repos_path.stem
+    match = re.fullmatch(r"(?P<lang>.+?)_repos_(?P<stars>\d+)_stars", stem)
+    if match:
+        lang = sanitize_filename_part(match.group("lang"))
+        stars = sanitize_filename_part(match.group("stars"))
+        filename = f"{lang}_repos_{stars}_stars_{end_date}.jsonl"
+    else:
+        base = sanitize_filename_part(stem)
+        filename = f"{base}_{end_date}.jsonl"
+    return repos_path.with_name(filename)
+
+
+def iter_jsonl_records(path: Path) -> List[Dict]:
+    records: List[Dict] = []
+    if not path.exists():
+        return records
+    with path.open("r", encoding="utf-8") as handle:
+        for line_no, line in enumerate(handle, 1):
+            stripped = line.strip()
+            if not stripped:
+                continue
+            try:
+                records.append(json.loads(stripped))
+            except json.JSONDecodeError:
+                print(
+                    f"Warning: could not parse progress JSON on line {line_no} of {path}",
+                    file=sys.stderr,
+                )
+    return records
+
+
+def write_jsonl_records(path: Path, records: List[Dict]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8") as handle:
+        for record in records:
+            handle.write(json.dumps(record) + "\n")
+
+
+def export_progress_jsonl(progress_path: Path, output_path: Path) -> int:
+    records = iter_jsonl_records(progress_path)
+    write_jsonl_records(output_path, records)
+    return len(records)
+
+
+def default_done_repos_path(progress_path: Path) -> Path:
+    return progress_path.with_name(f"{progress_path.name}.repos_done")
+
+
+def default_repo_status_path(progress_path: Path) -> Path:
+    return progress_path.with_name(f"{progress_path.name}.repo_status.jsonl")
 
 
 def ensure_iso_date(value: str) -> str:
@@ -319,6 +432,26 @@ def fetch_pr_patch(
     return response.text
 
 
+def is_bot_author(login: Optional[str]) -> bool:
+    if not login:
+        return False
+    normalized = login.strip().lower()
+    return (
+        normalized in KNOWN_BOT_LOGINS
+        or normalized.endswith("[bot]")
+        or normalized.endswith("-bot")
+        or normalized.endswith("_bot")
+    )
+
+
+def is_dependency_pr(node: Dict) -> bool:
+    title = node.get("title") or ""
+    body = node.get("body") or ""
+    head_ref = node.get("headRefName") or ""
+    combined = "\n".join([title, head_ref, body[:1000]])
+    return bool(DEPENDENCY_PR_PATTERN.search(combined))
+
+
 class JsonlWriter:
     def __init__(self, path: Path) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -340,17 +473,19 @@ class ProgressCache:
         self,
         seen_instances: Optional[Set[str]] = None,
         seen_repos: Optional[Set[str]] = None,
+        done_repos_path: Optional[Path] = None,
     ) -> None:
         self._seen_instances: Set[str] = seen_instances or set()
         self._seen_repos: Set[str] = seen_repos or set()
+        self._done_repos_path = done_repos_path
         self._lock = threading.Lock()
 
     @classmethod
-    def from_file(cls, path: Path) -> "ProgressCache":
+    def from_files(cls, progress_path: Path, done_repos_path: Path) -> "ProgressCache":
         seen_instances: Set[str] = set()
         seen_repos: Set[str] = set()
-        if path.exists():
-            with path.open("r", encoding="utf-8") as handle:
+        if progress_path.exists():
+            with progress_path.open("r", encoding="utf-8") as handle:
                 for line_no, line in enumerate(handle, 1):
                     stripped = line.strip()
                     if not stripped:
@@ -359,17 +494,20 @@ class ProgressCache:
                         payload = json.loads(stripped)
                     except json.JSONDecodeError:
                         print(
-                            f"Warning: could not parse progress JSON on line {line_no} of {path}",
+                            f"Warning: could not parse progress JSON on line {line_no} of {progress_path}",
                             file=sys.stderr,
                         )
                         continue
                     instance_id = payload.get("instance_id")
                     if instance_id:
                         seen_instances.add(str(instance_id))
-                    repo_slug = payload.get("repo")
+        if done_repos_path.exists():
+            with done_repos_path.open("r", encoding="utf-8") as handle:
+                for line in handle:
+                    repo_slug = line.strip()
                     if repo_slug:
-                        seen_repos.add(str(repo_slug))
-        return cls(seen_instances, seen_repos)
+                        seen_repos.add(repo_slug)
+        return cls(seen_instances, seen_repos, done_repos_path)
 
     def has_instance(self, instance_id: str) -> bool:
         with self._lock:
@@ -385,7 +523,13 @@ class ProgressCache:
 
     def mark_repo(self, repo_slug: str) -> None:
         with self._lock:
+            if repo_slug in self._seen_repos:
+                return
             self._seen_repos.add(repo_slug)
+            if self._done_repos_path is not None:
+                self._done_repos_path.parent.mkdir(parents=True, exist_ok=True)
+                with self._done_repos_path.open("a", encoding="utf-8") as handle:
+                    handle.write(f"{repo_slug}\n")
 
 
 def split_patch(diff_text: str) -> Tuple[str, str]:
@@ -490,6 +634,8 @@ def collect_pr_rows(
     per_page: int,
     writer: JsonlWriter,
     cache: ProgressCache,
+    include_bots: bool,
+    include_dependency_prs: bool,
 ) -> Tuple[List[Dict], Optional[RateLimitStatus]]:
     repo_slug = f"{owner}/{name}"
 
@@ -514,6 +660,7 @@ def collect_pr_rows(
 
         # If data is None, repository was not found - return empty results
         if data is None:
+            cache.mark_repo(repo_slug)
             return rows, last_rate_status
 
         repository = data.get("repository")
@@ -540,6 +687,13 @@ def collect_pr_rows(
             if created_dt < start:
                 reached_earlier_prs = True
                 break
+
+            author = (node.get("author") or {}).get("login")
+            if not include_bots and is_bot_author(author):
+                continue
+
+            if not include_dependency_prs and is_dependency_pr(node):
+                continue
 
             if not closing_nodes:
                 continue
@@ -574,7 +728,6 @@ def collect_pr_rows(
             modified_files = count_modified_files(patch_text)
             code_patch, test_patch = split_patch(patch_text)
 
-            author = (node.get("author") or {}).get("login")
             pr_url = node.get("url")
             base_record = {
                 "repo": repo_slug,
@@ -626,6 +779,8 @@ def process_repository(
     diff_headers: Dict[str, str],
     writer: JsonlWriter,
     cache: ProgressCache,
+    include_bots: bool,
+    include_dependency_prs: bool,
 ) -> Tuple[str, str, List[Dict], Optional[RateLimitStatus], Optional[Exception]]:
     session = requests.Session()
     try:
@@ -640,6 +795,8 @@ def process_repository(
             per_page,
             writer,
             cache,
+            include_bots,
+            include_dependency_prs,
         )
         return owner, name, rows, rate_status, None
     except requests.RequestException as exc:
@@ -675,7 +832,22 @@ def main() -> None:
     raw_repositories = load_repositories(args.repos_file)
 
     progress_path = Path(args.progress_jsonl)
-    progress_cache = ProgressCache.from_file(progress_path)
+    done_repos_path = (
+        Path(args.done_repos_file)
+        if args.done_repos_file
+        else default_done_repos_path(progress_path)
+    )
+    repo_status_path = (
+        Path(args.repo_status_jsonl)
+        if args.repo_status_jsonl
+        else default_repo_status_path(progress_path)
+    )
+    progress_cache = ProgressCache.from_files(progress_path, done_repos_path)
+    output_jsonl_path = (
+        Path(args.output_jsonl)
+        if args.output_jsonl
+        else auto_output_jsonl_path(args.repos_file, end_raw)
+    )
 
     repositories = [
         (owner, name)
@@ -684,9 +856,14 @@ def main() -> None:
     ]
     skipped_repos = len(raw_repositories) - len(repositories)
     if skipped_repos:
-        print(f"Skipping {skipped_repos} repositories already present in progress log.", file=sys.stderr)
+        print(
+            f"Skipping {skipped_repos} repositories already present in progress checkpoints.",
+            file=sys.stderr,
+        )
     if not repositories:
         print("No repositories left to process after filtering; exiting.", file=sys.stderr)
+        exported_rows = export_progress_jsonl(progress_path, output_jsonl_path)
+        print(f"Wrote {exported_rows} JSONL rows to {output_jsonl_path}", file=sys.stderr)
         return
 
     graphql_headers = {
@@ -699,14 +876,20 @@ def main() -> None:
     }
 
     writer = JsonlWriter(progress_path)
+    status_writer = JsonlWriter(repo_status_path)
     fails_path = Path(args.fails_file)
 
     all_rows: List[Dict] = []
+    completed_repos = 0
+    total_added_rows = 0
     try:
+        print(
+            f"Processing {len(repositories)} repositories with {args.workers} workers.",
+            file=sys.stderr,
+        )
         with ThreadPoolExecutor(max_workers=args.workers) as executor:
             futures = []
             for owner, name in repositories:
-                print(f"Collecting PRs for {owner}/{name}...", file=sys.stderr)
                 futures.append(
                     executor.submit(
                         process_repository,
@@ -719,38 +902,71 @@ def main() -> None:
                         diff_headers,
                         writer,
                         progress_cache,
+                        args.include_bots,
+                        args.include_dependency_prs,
                     )
                 )
 
             for future in as_completed(futures):
                 owner, name, rows, rate_status, error = future.result()
+                completed_repos += 1
                 if error is not None:
                     fails_path.parent.mkdir(parents=True, exist_ok=True)
                     with fails_path.open("a", encoding="utf-8") as fh:
                         fh.write(f"{owner}/{name}\t{error.__class__.__name__}: {error}\n")
+                    status_writer.write(
+                        {
+                            "repo": f"{owner}/{name}",
+                            "status": "failed",
+                            "rows_collected": 0,
+                            "error_type": error.__class__.__name__,
+                            "error": str(error),
+                            "completed_at": datetime.now(timezone.utc).isoformat(),
+                        }
+                    )
                     print(
                         f"  Failed {owner}/{name}: {error.__class__.__name__} ({error}); continuing.",
                         file=sys.stderr,
                     )
                     continue
 
-                print(f"  {len(rows)} rows collected for {owner}/{name}.", file=sys.stderr)
-                if rate_status and rate_status.remaining >= 0:
+                total_added_rows += len(rows)
+                status_writer.write(
+                    {
+                        "repo": f"{owner}/{name}",
+                        "status": "completed",
+                        "rows_collected": len(rows),
+                        "completed_at": datetime.now(timezone.utc).isoformat(),
+                    }
+                )
+
+                if rows:
+                    print(
+                        f"Added {len(rows)} rows from {owner}/{name} "
+                        f"({completed_repos}/{len(repositories)} repos done, {total_added_rows} total).",
+                        file=sys.stderr,
+                    )
+                elif completed_repos % 25 == 0:
+                    print(
+                        f"Processed {completed_repos}/{len(repositories)} repositories; "
+                        f"added {total_added_rows} rows so far.",
+                        file=sys.stderr,
+                    )
+
+                if rate_status and 0 <= rate_status.remaining < 100:
                     reset_suffix = ""
                     if rate_status.reset_epoch:
                         reset_dt = datetime.fromtimestamp(rate_status.reset_epoch, tz=timezone.utc)
-                        reset_suffix = f" (reset {reset_dt.isoformat()})"
-                    print(
-                        f"  GraphQL credits remaining: {rate_status.remaining}{reset_suffix}",
-                        file=sys.stderr,
-                    )
-                else:
-                    print("  GraphQL credits remaining: unavailable", file=sys.stderr)
+                        reset_suffix = f" reset {reset_dt.isoformat()}"
+                    print(f"GraphQL credits low: {rate_status.remaining}.{reset_suffix}", file=sys.stderr)
                 all_rows.extend(rows)
     finally:
         writer.close()
+        status_writer.close()
 
     print(f"Total rows collected: {len(all_rows)}", file=sys.stderr)
+    exported_rows = export_progress_jsonl(progress_path, output_jsonl_path)
+    print(f"Wrote {exported_rows} JSONL rows to {output_jsonl_path}", file=sys.stderr)
 
     df = assemble_dataframe(all_rows)
     if df is not None and args.output_csv:
