@@ -96,18 +96,6 @@ def parse_args() -> argparse.Namespace:
         help="Minimum number of supported source files changed in test_patch (default: 1). Use 0 to disable.",
     )
     parser.add_argument(
-        "--min-py-files",
-        dest="min_source_files",
-        type=int,
-        help=argparse.SUPPRESS,
-    )
-    parser.add_argument(
-        "--min-py-test-files",
-        dest="min_test_files",
-        type=int,
-        help=argparse.SUPPRESS,
-    )
-    parser.add_argument(
         "--min-added-lines",
         type=int,
         default=5,
