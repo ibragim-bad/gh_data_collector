@@ -6,8 +6,9 @@ The script rewrites the instance_id to the {owner}__{name}-{pull_number} format
 and keeps only rows that satisfy the following constraints:
   * PR is linked to at most one unique issue_number
   * meta.num_modified_files <= 10
-  * patch changes at least --min-py-files Python files
-  * test_patch changes at least --min-py-test-files Python files
+  * patch changes at least --min-source-files supported source files
+  * test_patch changes at least --min-test-files supported test files
+  * patch does not add inline tests inside non-test source files
   * patch adds at least --min-added-lines lines
   * len(patch) < 20000
   * len(test_patch) < 30000
@@ -35,6 +36,41 @@ MAX_PROBLEM_LEN = 100_000
 TEST_PATH_PATTERN = re.compile(r"(?i)(test(?:ing|s)?|e2e)")
 DIFF_GIT_PATTERN = re.compile(r"^diff --git a/(.*?) b/(.*?)$")
 PLUS_FILE_PATTERN = re.compile(r"^\+\+\+ b/(.*?)$")
+SUPPORTED_SOURCE_SUFFIXES = {
+    ".py",
+    ".pyi",
+    ".java",
+    ".ts",
+    ".tsx",
+    ".mts",
+    ".cts",
+    ".rs",
+    ".go",
+}
+INLINE_TEST_SUFFIXES = {
+    ".py",
+    ".pyi",
+    ".java",
+    ".ts",
+    ".tsx",
+    ".mts",
+    ".cts",
+    ".rs",
+    ".go",
+}
+INLINE_TEST_PATTERNS = {
+    ".py": re.compile(r"\b(def\s+test_[A-Za-z0-9_]*|class\s+Test[A-Za-z0-9_]*|pytest\.|unittest\.)"),
+    ".pyi": re.compile(r"\b(def\s+test_[A-Za-z0-9_]*|class\s+Test[A-Za-z0-9_]*|pytest\.|unittest\.)"),
+    ".java": re.compile(r"(@Test\b|\bclass\s+\w*Test\b|\bvoid\s+test[A-Z_a-z0-9]*\s*\()"),
+    ".ts": re.compile(r"\b(describe|it|test)\s*\("),
+    ".tsx": re.compile(r"\b(describe|it|test)\s*\("),
+    ".mts": re.compile(r"\b(describe|it|test)\s*\("),
+    ".cts": re.compile(r"\b(describe|it|test)\s*\("),
+    ".rs": re.compile(
+        r"(#\s*\[\s*(cfg\s*\(\s*test\s*\)|(?:tokio::|async_std::)?test)|\bmod\s+tests\b|\bfn\s+test[_a-zA-Z0-9]*\b)"
+    ),
+    ".go": re.compile(r"\bfunc\s+(Test|Benchmark|Example)[A-Z_a-z0-9]*\s*\("),
+}
 
 
 def parse_args() -> argparse.Namespace:
@@ -46,16 +82,30 @@ def parse_args() -> argparse.Namespace:
         help="Path to the JSONL file produced by fetch_prs.py.",
     )
     parser.add_argument(
-        "--min-py-files",
+        "--min-source-files",
+        dest="min_source_files",
         type=int,
         default=1,
-        help="Minimum number of Python files changed in patch (default: 1). Use 0 to disable.",
+        help="Minimum number of supported source files changed in patch (default: 1). Use 0 to disable.",
+    )
+    parser.add_argument(
+        "--min-test-files",
+        dest="min_test_files",
+        type=int,
+        default=1,
+        help="Minimum number of supported source files changed in test_patch (default: 1). Use 0 to disable.",
+    )
+    parser.add_argument(
+        "--min-py-files",
+        dest="min_source_files",
+        type=int,
+        help=argparse.SUPPRESS,
     )
     parser.add_argument(
         "--min-py-test-files",
+        dest="min_test_files",
         type=int,
-        default=1,
-        help="Minimum number of Python files changed in test_patch (default: 1). Use 0 to disable.",
+        help=argparse.SUPPRESS,
     )
     parser.add_argument(
         "--min-added-lines",
@@ -64,10 +114,10 @@ def parse_args() -> argparse.Namespace:
         help="Minimum number of added lines in patch (default: 5). Use 0 to disable.",
     )
     args = parser.parse_args()
-    if args.min_py_files < 0:
-        raise SystemExit("--min-py-files must be >= 0.")
-    if args.min_py_test_files < 0:
-        raise SystemExit("--min-py-test-files must be >= 0.")
+    if args.min_source_files < 0:
+        raise SystemExit("--min-source-files must be >= 0.")
+    if args.min_test_files < 0:
+        raise SystemExit("--min-test-files must be >= 0.")
     if args.min_added_lines < 0:
         raise SystemExit("--min-added-lines must be >= 0.")
     return args
@@ -124,8 +174,51 @@ def changed_files_from_patch(patch_text: str) -> Set[str]:
     return files
 
 
-def count_python_files(patch_text: str) -> int:
-    return sum(1 for path in changed_files_from_patch(patch_text) if Path(path).suffix == ".py")
+def is_supported_source_file(path: str) -> bool:
+    return Path(path).suffix.lower() in SUPPORTED_SOURCE_SUFFIXES
+
+
+def count_supported_source_files(patch_text: str) -> int:
+    return sum(1 for path in changed_files_from_patch(patch_text) if is_supported_source_file(path))
+
+
+def is_test_path(path: str) -> bool:
+    return bool(TEST_PATH_PATTERN.search(path))
+
+
+def has_inline_tests(patch_text: str) -> bool:
+    current_file = ""
+    current_pattern: Optional[re.Pattern[str]] = None
+
+    for raw_line in patch_text.splitlines():
+        diff_match = DIFF_GIT_PATTERN.match(raw_line)
+        if diff_match:
+            current_file = normalize_diff_path(diff_match.group(2))
+            suffix = Path(current_file).suffix.lower()
+            current_pattern = (
+                INLINE_TEST_PATTERNS.get(suffix)
+                if suffix in INLINE_TEST_SUFFIXES and not is_test_path(current_file)
+                else None
+            )
+            continue
+
+        plus_match = PLUS_FILE_PATTERN.match(raw_line)
+        if plus_match:
+            current_file = normalize_diff_path(plus_match.group(1))
+            suffix = Path(current_file).suffix.lower()
+            current_pattern = (
+                INLINE_TEST_PATTERNS.get(suffix)
+                if suffix in INLINE_TEST_SUFFIXES and not is_test_path(current_file)
+                else None
+            )
+            continue
+
+        if not current_pattern or not raw_line.startswith("+") or raw_line.startswith("+++"):
+            continue
+        if current_pattern.search(raw_line[1:]):
+            return True
+
+    return False
 
 
 def count_added_lines(patch_text: str) -> int:
@@ -220,8 +313,8 @@ def find_multi_issue_prs(path: Path) -> Set[Tuple[str, Any]]:
 
 def filter_rejection_reason(
     record: Dict[str, Any],
-    min_py_files: int,
-    min_py_test_files: int,
+    min_source_files: int,
+    min_test_files: int,
     min_added_lines: int,
 ) -> Optional[str]:
     meta = record.get("meta") or {}
@@ -237,10 +330,12 @@ def filter_rejection_reason(
         return "test_patch_size"
     if len(problem_statement) >= MAX_PROBLEM_LEN:
         return "problem_size"
-    if count_python_files(patch) < min_py_files:
-        return "min_py_files"
-    if count_python_files(test_patch) < min_py_test_files:
-        return "min_py_test_files"
+    if has_inline_tests(patch):
+        return "inline_tests"
+    if count_supported_source_files(patch) < min_source_files:
+        return "min_source_files"
+    if count_supported_source_files(test_patch) < min_test_files:
+        return "min_test_files"
     if count_added_lines(patch) < min_added_lines:
         return "min_added_lines"
     return None
@@ -269,8 +364,9 @@ def main() -> None:
     kept = 0
     skipped = 0
     skipped_multi_issue = 0
-    skipped_min_py_files = 0
-    skipped_min_py_test_files = 0
+    skipped_inline_tests = 0
+    skipped_min_source_files = 0
+    skipped_min_test_files = 0
     skipped_min_added_lines = 0
     with output_path.open("w", encoding="utf-8") as out_file:
         for idx, record in iter_records(input_path):
@@ -286,16 +382,18 @@ def main() -> None:
             repair_empty_test_patch(record)
             rejection_reason = filter_rejection_reason(
                 record,
-                args.min_py_files,
-                args.min_py_test_files,
+                args.min_source_files,
+                args.min_test_files,
                 args.min_added_lines,
             )
             if rejection_reason is not None:
                 skipped += 1
-                if rejection_reason == "min_py_files":
-                    skipped_min_py_files += 1
-                elif rejection_reason == "min_py_test_files":
-                    skipped_min_py_test_files += 1
+                if rejection_reason == "inline_tests":
+                    skipped_inline_tests += 1
+                elif rejection_reason == "min_source_files":
+                    skipped_min_source_files += 1
+                elif rejection_reason == "min_test_files":
+                    skipped_min_test_files += 1
                 elif rejection_reason == "min_added_lines":
                     skipped_min_added_lines += 1
                 continue
@@ -305,8 +403,9 @@ def main() -> None:
     print(
         f"Finished. Kept {kept} rows, skipped {skipped}. "
         f"Skipped {skipped_multi_issue} rows due to multi-issue PR linkage. "
-        f"Skipped {skipped_min_py_files} rows due to --min-py-files. "
-        f"Skipped {skipped_min_py_test_files} rows due to --min-py-test-files. "
+        f"Skipped {skipped_inline_tests} rows due to inline tests in patch. "
+        f"Skipped {skipped_min_source_files} rows due to --min-source-files. "
+        f"Skipped {skipped_min_test_files} rows due to --min-test-files. "
         f"Skipped {skipped_min_added_lines} rows due to --min-added-lines. "
         f"Filtered data written to {output_path}"
     )

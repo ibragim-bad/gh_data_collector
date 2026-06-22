@@ -5,6 +5,9 @@ __pycache__/
 dump/
 nb/
 .DS_Store
+*.json
+*.jsonl
+*.txt
 
 # C extensions
 *.so
